@@ -1,0 +1,6 @@
+polars
+pyarrow
+google-cloud-firestore
+typer
+pytest
+python-dotenv
