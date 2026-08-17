@@ -71,17 +71,19 @@ async def _commit_batch(
                 await asyncio.sleep(2 ** attempt)
 
 
-async def load_to_firestore(df_delta: pl.DataFrame, collection_name: str = "catastro_sri", reset_checkpoint: bool = False):
+async def load_to_firestore(df_delta: pl.DataFrame, collection_name: str = "catastro_sri", reset_checkpoint: bool = False, checkpoint_db: str = "staging/checkpoints.db", clear_checkpoints: bool = True):
     _print_mode()
     await _run_streaming_load(
         _in_memory_chunks(df_delta),
         total_records=len(df_delta),
         collection_name=collection_name,
         reset_checkpoint=reset_checkpoint,
+        checkpoint_db=checkpoint_db,
+        clear_checkpoints=clear_checkpoints,
     )
 
 
-async def load_to_firestore_from_parquet(delta_path: str, collection_name: str = "catastro_sri", reset_checkpoint: bool = False):
+async def load_to_firestore_from_parquet(delta_path: str, collection_name: str = "catastro_sri", reset_checkpoint: bool = False, checkpoint_db: str = "staging/checkpoints.db", clear_checkpoints: bool = True):
     """Streams a persisted delta Parquet file into Firestore in chunks.
 
     Keeps the full delta off RAM during the load: only one batch of
@@ -89,6 +91,12 @@ async def load_to_firestore_from_parquet(delta_path: str, collection_name: str =
     resident footprint of the load phase drops from the whole DataFrame
     to a single chunk. Checkpoints and retry logic are shared with the
     in-memory loader.
+
+    ``checkpoint_db`` lets callers point at a specific SQLite file (e.g.
+    honouring a custom ``--staging-dir``). ``clear_checkpoints`` may be
+    disabled so the caller clears checkpoints only after it has updated
+    ``previous_catastro.parquet``, closing the window in which a crash
+    between the two steps would force a full re-load on retry.
     """
     _print_mode()
     total_records = pq.ParquetFile(delta_path).metadata.num_rows
@@ -97,6 +105,8 @@ async def load_to_firestore_from_parquet(delta_path: str, collection_name: str =
         total_records=total_records,
         collection_name=collection_name,
         reset_checkpoint=reset_checkpoint,
+        checkpoint_db=checkpoint_db,
+        clear_checkpoints=clear_checkpoints,
     )
 
 
@@ -124,10 +134,12 @@ async def _run_streaming_load(
     total_records: int,
     collection_name: str,
     reset_checkpoint: bool,
+    checkpoint_db: str = "staging/checkpoints.db",
+    clear_checkpoints: bool = True,
 ):
     db = AsyncClient()
     semaphore = asyncio.Semaphore(MAX_CONCURRENCY)
-    checkpoint_mgr = CheckpointManager()
+    checkpoint_mgr = CheckpointManager(checkpoint_db)
 
     if reset_checkpoint:
         checkpoint_mgr.clear()
@@ -158,4 +170,5 @@ async def _run_streaming_load(
         await asyncio.gather(*tasks)
 
     print("Load completed successfully!")
-    checkpoint_mgr.clear()
+    if clear_checkpoints:
+        checkpoint_mgr.clear()

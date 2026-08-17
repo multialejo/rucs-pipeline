@@ -221,6 +221,57 @@ agotar el heap Java (`Xmx8g` del contenedor). Esto es un límite del
 Para cargar el dataset completo contra el emulador se requiere
 `Xmx ≥ 25 GB` y RAM del host `≥ 32 GB`.
 
+### Escenario 7 — Reanudación ligera con `--resume` (muerte por OOM)
+
+Simula el escenario de producción: el proceso muere por límite de RAM
+durante la carga y se reanuda **sin repetir** las fases pesadas de
+extracción/transformación (~11 GB de pico), solo re-cargando el delta ya
+persistido en disco (RAM mínima).
+
+1. Preparar un delta grande (igual que en Escenario 5):
+
+```bash
+python - <<'EOF'
+import polars as pl
+pl.read_parquet("/tmp/catastro_small.parquet").slice(0, 100_000) \
+  .write_parquet("staging/previous_catastro.parquet")
+EOF
+```
+
+2. Interrumpir un `run` a mitad de la carga (deja `staging/delta.parquet`
+   y `staging/checkpoints.db` con los lotes completados):
+
+```bash
+python -m etl run --data-dir datasets_sample/small --reset-checkpoint > /tmp/load.log 2>&1 &
+PID=$!
+sleep 12
+kill -TERM $PID
+```
+
+3. Reanudar en modo ligero:
+
+```bash
+python -m etl run --resume --data-dir datasets_sample/small
+```
+
+**Resultados esperados**
+
+- NO se imprimen las fases "1. Extracting SRI CSV files..." ni
+  "2. Loading data..."; el output empieza con `[resume] Reanudando carga`.
+- Se saltan los lotes ya completados y se reanuda desde el siguiente.
+- `Load completed successfully!` + "Snapshot previo actualizado desde
+  current_catastro.parquet".
+- Conteo final exacto (sin duplicados ni faltantes); checkpoints vacíos.
+
+4. Casos de error esperados:
+
+```bash
+python -m etl run --resume --data-dir datasets_sample/small --reset-checkpoint
+# → ERROR: --resume no puede combinarse con --reset-checkpoint
+rm staging/delta.parquet && python -m etl run --resume --data-dir datasets_sample/small
+# → ERROR: no existe staging/delta.parquet...
+```
+
 ## 5. Hallazgos documentados
 
 | Hallazgo | Detalle |
@@ -265,4 +316,5 @@ python -m etl transform --data-dir datasets_sample/small  # CSV → Parquet
 python -m etl diff --data-dir datasets_sample/small       # delta informativo
 python -m etl run --data-dir datasets_sample/small        # pipeline completo
 python -m etl run --data-dir datasets_sample/small --reset-checkpoint
+python -m etl run --resume --data-dir datasets_sample/small   # reanudar ligero
 ```

@@ -13,7 +13,7 @@ from etl.transform import (
     write_current_parquet,
     write_delta_parquet,
 )
-from etl.load import BATCH_SIZE, load_to_firestore_from_parquet
+from etl.load import BATCH_SIZE, CheckpointManager, load_to_firestore_from_parquet
 
 app = typer.Typer(help="CLI for the SRI RUC Catastro ETL pipeline to Firestore")
 
@@ -32,9 +32,55 @@ def run(
     staging_dir: str = typer.Option("staging", help="Directory for Parquet staging files"),
     collection: str = typer.Option("catastro_sri", help="Destination Firestore collection"),
     reset_checkpoint: bool = typer.Option(False, "--reset-checkpoint", help="Clears previous SQLite checkpoints"),
+    resume: bool = typer.Option(False, "--resume", help="Reanuda la carga desde staging/delta.parquet sin re-transformar (RAM moderada)"),
 ):
-    """Runs the full Extract, Transform, Delta, and Checkpointed Load pipeline."""
+    """Runs the full Extract, Transform, Delta, and Checkpointed Load pipeline.
+
+    Con ``--resume`` salta las fases de extracción/transformación/delta y
+    reanuda la carga desde el ``staging/delta.parquet`` ya persistido,
+    saltando los lotes marcados como completados en ``checkpoints.db``.
+    Útil tras una interrupción o muerte por OOM: los reintentos solo
+    re-hacen la fase de carga en streaming, de RAM mínima.
+    """
     Path(staging_dir).mkdir(parents=True, exist_ok=True)
+    checkpoint_db = str(Path(staging_dir) / "checkpoints.db")
+
+    if resume and reset_checkpoint:
+        typer.echo("ERROR: --resume no puede combinarse con --reset-checkpoint.", err=True)
+        raise typer.Exit(code=1)
+
+    if resume:
+        delta_path = Path(staging_dir) / "delta.parquet"
+        if not delta_path.exists():
+            typer.echo(
+                f"ERROR: no existe {delta_path}. Ejecuta `python -m etl run` (sin --resume) "
+                "para generar el delta antes de reanudar.",
+                err=True,
+            )
+            raise typer.Exit(code=1)
+
+        typer.echo(f"[resume] Reanudando carga desde {delta_path} (sin extraer/transformar)...")
+        asyncio.run(load_to_firestore_from_parquet(
+            str(delta_path),
+            collection,
+            reset_checkpoint=False,
+            checkpoint_db=checkpoint_db,
+            clear_checkpoints=False,
+        ))
+
+        # Promote the snapshot persisted by the original run only after the
+        # load completed, then clear checkpoints (crash-safe ordering).
+        current_path = Path(staging_dir) / "current_catastro.parquet"
+        if current_path.exists():
+            current_path.replace(Path(staging_dir) / "previous_catastro.parquet")
+            typer.echo("Snapshot previo actualizado desde current_catastro.parquet.")
+        else:
+            typer.echo(
+                "NOTA: no se encontró current_catastro.parquet; el snapshot previo no se "
+                "actualizó. El próximo `run` recomputará el delta completo (upsert idempotente)."
+            )
+        CheckpointManager(checkpoint_db).clear()
+        return
 
     typer.echo("1. Extracting SRI CSV files...")
     result, cleaned_df, delta_df = _extract_clean_delta(data_dir, staging_dir)
@@ -53,11 +99,24 @@ def run(
     delta_path = write_delta_parquet(delta_df, staging_dir=staging_dir, row_group_size=BATCH_SIZE)
     del delta_df
 
-    typer.echo("2. Loading data to Firestore / Firebase Emulator...")
-    asyncio.run(load_to_firestore_from_parquet(delta_path, collection, reset_checkpoint=reset_checkpoint))
+    # Persist the cleaned snapshot before the load so a later `--resume` can
+    # promote it to previous_catastro.parquet once the load completes.
+    write_current_parquet(cleaned_df, staging_dir=staging_dir)
 
-    # Update the staging Parquet for the next cycle
+    typer.echo("2. Loading data to Firestore / Firebase Emulator...")
+    asyncio.run(load_to_firestore_from_parquet(
+        str(delta_path),
+        collection,
+        reset_checkpoint=reset_checkpoint,
+        checkpoint_db=checkpoint_db,
+        clear_checkpoints=False,
+    ))
+
+    # Update the staging Parquet for the next cycle, then clear checkpoints:
+    # checkpoints must survive until the snapshot is updated so a crash in
+    # between still resumes cheaply on the next run.
     cleaned_df.write_parquet(Path(staging_dir) / "previous_catastro.parquet")
+    CheckpointManager(checkpoint_db).clear()
     typer.echo("Staging Parquet updated successfully.")
 
 

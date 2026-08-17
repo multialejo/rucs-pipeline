@@ -122,6 +122,30 @@ python -m etl run --collection catastro_ruc
 
 - Los lotes ya completados se saltan (upsert idempotente, sin duplicados).
 
+### Reanudación ligera con `--resume` (muerte por RAM / OOM)
+
+Cada `run` repite la fase extract/transform/delta (~11 GB de pico). Si la
+máquina no da para esa fase, reanudar con `--resume` **salta esa fase por
+completo** y solo re-ejecuta la carga en streaming desde
+`staging/delta.parquet` (RAM mínima, ~1 lote de 500 filas). Repitiendo
+este comando se completa el dataset con recursos moderados:
+
+```bash
+python -m etl run --resume --collection catastro_ruc
+```
+
+- Requiere que exista `staging/delta.parquet` (lo escribe el `run` anterior
+  antes de cargar). Si no existe, termina con error indicando que se
+  ejecute primero `run` sin `--resume`.
+- **Nunca** combinar con `--reset-checkpoint` (borraría los lotes ya
+  cargados) ni modificar los CSVs entre reintentos (desplazaría la
+  numeración de lotes).
+- Al completar, promueve `staging/current_catastro.parquet` a
+  `previous_catastro.parquet`, preservando el delta diferencial del
+  siguiente ciclo. Si ese archivo no existe, lo notifica y el próximo
+  `run` recomputará el delta completo (upsert idempotente, solo costo de
+  escrituras).
+
 ## 5. Verificación post-carga
 
 ```bash
@@ -178,5 +202,6 @@ python -m etl estimate
 nohup python -m etl run --collection catastro_ruc > /tmp/prod_load.log 2>&1 &
 tail -f /tmp/prod_load.log
 kill -TERM <PID>                                   # si hay que interrumpir
-python -m etl run --collection catastro_ruc        # reanudar
+python -m etl run --collection catastro_ruc        # reanudar (re-transforma)
+python -m etl run --resume --collection catastro_ruc  # reanudar ligero (solo carga)
 ```
