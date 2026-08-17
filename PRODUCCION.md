@@ -11,7 +11,7 @@ CLI y variables de entorno del SDK.
 
 | Requisito | Detalle |
 |---|---|
-| RAM libre | **≥ 16 GB** (7M registros ≈ 7,7 GB RSS en carga; pico ~10-11 GB durante la extracción — medido a ~1,1 KB/fila en Polars) |
+| RAM libre | **≥ 16 GB** (pico ~10-11 GB durante extracción/transform/delta — medido a ~1,1 KB/fila en Polars). La fase de carga en sí es de RAM mínima: el delta se lee de `staging/delta.parquet` en lotes de 500 filas desde disco |
 | Python | ≥ 3.11 con `.venv` y `requirements.txt` instalado |
 | Datos | Repo completo con `datasets/` (~2,8 GB, 24 CSVs provinciales) |
 | Credenciales | `serviceAccountKey.json` con rol de escritura en Firestore (Cloud Datastore User) |
@@ -80,6 +80,11 @@ EOF
 ls staging/          # solo checkpoints.db (sin previous_catastro.parquet)
 ```
 
+> Durante el `run` se genera `staging/delta.parquet` (delta persistido que
+> la carga lee de disco en lotes de 500 filas, manteniendo la RAM mínima en
+> la fase de carga). Se regenera en cada ciclo; al terminar,
+> `previous_catastro.parquet` se actualiza como base del próximo delta.
+
 ## 4. Ejecución de la carga
 
 ```bash
@@ -142,7 +147,8 @@ EOF
   `RAZON_SOCIAL`, columnas enriquecidas).
 - Confirmar que el run finalizó con `Load completed successfully!` y que
   se creó `staging/previous_catastro.parquet` (habilita el delta del
-  próximo ciclo).
+  próximo ciclo). `staging/delta.parquet` queda como artefacto
+  inspeccionable del último ciclo.
 
 ## 6. Ciclos siguientes
 

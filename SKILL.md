@@ -26,7 +26,7 @@ cli_command: "python -m etl <subcommand>"
 - **Emulator support:** Automatic detection of `FIRESTORE_EMULATOR_HOST` for local development/testing without touching production or incurring cost.
 - **Auth (production):** Service account JSON key, referenced via the standard `GOOGLE_APPLICATION_CREDENTIALS` environment variable. The SDK picks this up automatically — no key path should be hardcoded in the pipeline code.
 - **Destination:** A Firestore/Firebase collection.
-- **Memory constraint:** Never materialize the full DataFrame into a single `dict()`/list of dicts at once; process in chunks using `.iter_slices(n_rows=500)`.
+- **Memory constraint:** Never materialize the full DataFrame into a single `dict()`/list of dicts at once. The `run` command persists the computed delta to `staging/delta.parquet` and streams it back from disk in chunks of 500 rows, so the load phase holds only one batch in RAM. The in-memory `iter_slices(n_rows=500)` path remains available for direct `load_to_firestore()` calls.
 - **Network/cost constraint:** Apply a differential strategy (cost-suppression), skipping records unchanged since the previous Parquet snapshot.
 
 ## Agent Execution Instructions
@@ -237,7 +237,11 @@ def estimate_firestore_write(
 - Rely on automatic `FIRESTORE_EMULATOR_HOST` detection by the GCP SDK.
 - In production, credentials come from `GOOGLE_APPLICATION_CREDENTIALS` (service account JSON) — the SDK reads this automatically; do not pass key paths in code.
 - Batch in groups of at most **500 operations** (Firestore limit).
-- Use `iter_slices()` for constant RAM usage.
+- Keep the delta off RAM during the load: `run` persists it to
+  `staging/delta.parquet` (written with `row_group_size=500`) and the
+  loader streams it back in 500-row batches via
+  `pyarrow.parquet.ParquetFile.iter_batches`. The `iter_slices()` path
+  stays for direct in-memory calls.
 
 ```python
 import os
@@ -245,6 +249,7 @@ import asyncio
 import sqlite3
 from pathlib import Path
 import polars as pl
+import pyarrow.parquet as pq
 from google.cloud.firestore_v1.async_client import AsyncClient
 
 BATCH_SIZE = 500
@@ -313,10 +318,59 @@ async def _commit_batch(
 
 
 async def load_to_firestore(df_delta: pl.DataFrame, collection_name: str = "catastro_sri", reset_checkpoint: bool = False):
-    # In production, GOOGLE_APPLICATION_CREDENTIALS must point to a service
-    # account JSON key with Firestore write access. AsyncClient() picks it
-    # up automatically; when FIRESTORE_EMULATOR_HOST is set, credentials
-    # are bypassed entirely.
+    _print_mode()
+    await _run_streaming_load(
+        _in_memory_chunks(df_delta),
+        total_records=len(df_delta),
+        collection_name=collection_name,
+        reset_checkpoint=reset_checkpoint,
+    )
+
+
+async def load_to_firestore_from_parquet(delta_path: str, collection_name: str = "catastro_sri", reset_checkpoint: bool = False):
+    """Streams a persisted delta Parquet file into Firestore in chunks.
+
+    Keeps the full delta off RAM during the load: only one batch of
+    ``BATCH_SIZE`` records is materialized at a time from disk, so the
+    resident footprint of the load phase drops from the whole DataFrame
+    to a single chunk. Checkpoints and retry logic are shared with the
+    in-memory loader.
+    """
+    _print_mode()
+    total_records = pq.ParquetFile(delta_path).metadata.num_rows
+    await _run_streaming_load(
+        _parquet_chunks(delta_path),
+        total_records=total_records,
+        collection_name=collection_name,
+        reset_checkpoint=reset_checkpoint,
+    )
+
+
+def _print_mode():
+    emulator_host = os.getenv("FIRESTORE_EMULATOR_HOST")
+    if emulator_host:
+        print(f"Emulator mode detected: connecting to {emulator_host}")
+    else:
+        print("Production mode detected: connecting to GCP Firestore")
+
+
+def _in_memory_chunks(df_delta: pl.DataFrame):
+    for chunk_id, chunk_df in enumerate(df_delta.iter_slices(n_rows=BATCH_SIZE)):
+        yield chunk_id, chunk_df.to_dicts()
+
+
+def _parquet_chunks(delta_path: str):
+    parquet_file = pq.ParquetFile(delta_path)
+    for chunk_id, batch in enumerate(parquet_file.iter_batches(batch_size=BATCH_SIZE)):
+        yield chunk_id, batch.to_pylist()
+
+
+async def _run_streaming_load(
+    chunk_iter,
+    total_records: int,
+    collection_name: str,
+    reset_checkpoint: bool,
+):
     db = AsyncClient()
     semaphore = asyncio.Semaphore(MAX_CONCURRENCY)
     checkpoint_mgr = CheckpointManager()
@@ -324,24 +378,17 @@ async def load_to_firestore(df_delta: pl.DataFrame, collection_name: str = "cata
     if reset_checkpoint:
         checkpoint_mgr.clear()
 
-    emulator_host = os.getenv("FIRESTORE_EMULATOR_HOST")
-    if emulator_host:
-        print(f"Emulator mode detected: connecting to {emulator_host}")
-    else:
-        print("Production mode detected: connecting to GCP Firestore")
-
-    total_chunks = (len(df_delta) // BATCH_SIZE) + (1 if len(df_delta) % BATCH_SIZE != 0 else 0)
-    print(f"Starting load of {len(df_delta):,} records in {total_chunks:,} batches...")
+    total_chunks = (total_records // BATCH_SIZE) + (1 if total_records % BATCH_SIZE != 0 else 0)
+    print(f"Starting load of {total_records:,} records in {total_chunks:,} batches...")
 
     tasks = []
     skipped_chunks = 0
 
-    for chunk_id, chunk_df in enumerate(df_delta.iter_slices(n_rows=BATCH_SIZE)):
+    for chunk_id, chunk_dicts in chunk_iter:
         if checkpoint_mgr.is_chunk_completed(chunk_id):
             skipped_chunks += 1
             continue
 
-        chunk_dicts = chunk_df.to_dicts()
         task = asyncio.create_task(
             _commit_batch(db, collection_name, chunk_dicts, chunk_id, checkpoint_mgr, semaphore)
         )
@@ -380,7 +427,7 @@ from etl.transform import (
     write_current_parquet,
     write_delta_parquet,
 )
-from etl.load import load_to_firestore
+from etl.load import BATCH_SIZE, load_to_firestore_from_parquet
 
 app = typer.Typer(help="CLI for the SRI RUC Catastro ETL pipeline to Firestore")
 
@@ -417,8 +464,11 @@ def run(
 
     typer.echo(f"   Records to upsert: {len(delta_df):,}")
 
+    delta_path = write_delta_parquet(delta_df, staging_dir=staging_dir, row_group_size=BATCH_SIZE)
+    del delta_df
+
     typer.echo("2. Loading data to Firestore / Firebase Emulator...")
-    asyncio.run(load_to_firestore(delta_df, collection, reset_checkpoint=reset_checkpoint))
+    asyncio.run(load_to_firestore_from_parquet(delta_path, collection, reset_checkpoint=reset_checkpoint))
 
     # Update the staging Parquet for the next cycle
     cleaned_df.write_parquet(Path(staging_dir) / "previous_catastro.parquet")
@@ -738,7 +788,7 @@ pytest tests/ -v
 3. **Emulator support:** Detects `FIRESTORE_EMULATOR_HOST` without requiring real GCP credentials.
 4. **Production auth:** Reads credentials from `GOOGLE_APPLICATION_CREDENTIALS` (service account JSON) with no hardcoded key paths.
 5. **Correct source parsing:** Reads `datasets/SRI_RUC_*.csv` as `latin1`, semicolon-delimited, tolerating ragged rows without crashing, and logs how many rows were dropped.
-6. **Memory and cost optimization:** Uses `iter_slices()` to keep a constant RAM footprint and filters deltas to avoid unnecessary Firestore rewrites.
+6. **Memory and cost optimization:** Streams the delta from `staging/delta.parquet` in 500-row batches so the load phase holds only one batch in RAM, and filters deltas to avoid unnecessary Firestore rewrites.
 7. **Test coverage:** `pytest tests/` passes and covers zero-padding, `doc_id` construction, delta correctness (no-previous-snapshot and changed-rows cases).
 8. **`estimate` subcommand:** `python -m etl estimate` imprime CSV files leídos, filas extraídas, filas descartadas, registros a upsert y nº de lotes Firestore (÷500) sin escribir Parquet ni tocar Firebase. Cuando no existe `staging/previous_catastro.parquet` lo reporta explícitamente como "full load inicial".
 9. **`transform` subcommand:** `python -m etl transform [--output PATH]` produce únicamente un Parquet con la data limpia (default `staging/current_catastro.parquet`). No calcula delta, no escribe `previous_catastro.parquet` y no se conecta a Firebase.

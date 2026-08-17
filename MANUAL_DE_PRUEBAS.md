@@ -95,7 +95,9 @@ python -m etl run --data-dir datasets_sample/small --reset-checkpoint
 
 - `Emulator mode detected: connecting to localhost:8080`.
 - 200.000 registros en 400 lotes, `Load completed successfully!`.
-- Se crea `staging/previous_catastro.parquet`.
+- Se crea `staging/delta.parquet` (el delta se persiste y la carga lo lee
+  de disco en lotes de 500 filas, no desde RAM) y
+  `staging/previous_catastro.parquet`.
 - Checkpoints vacíos al terminar.
 
 **Verificación vía REST (conteo y spot-check)**
@@ -188,7 +190,8 @@ python -m etl run --data-dir datasets_sample/small
 **Resultados esperados**
 
 - Los lotes ya completados se saltan y se reanuda desde el último lote
-  pendiente.
+  pendiente. La carga se reanuda leyendo el `staging/delta.parquet`
+  regenerado (los `chunk_id` son estables respecto al run anterior).
 - Conteo final exacto (sin duplicados ni faltantes).
 - Checkpoints vacíos al completar.
 
@@ -205,8 +208,9 @@ python -m etl run --data-dir datasets_sample/full --reset-checkpoint
 **Resultados esperados**
 
 - `estimate`: 2.137.842 filas, 0 descartadas, 4.276 lotes.
-- Extracción/transform/delta de 2,1M filas en <2 min, memoria estable
-  (~2,3 GB RSS gracias a `iter_slices`).
+- Extracción/transform/delta de 2,1M filas en <2 min (~2,3 GB RSS en esta
+  fase). Durante la carga la RAM es mínima: el delta se lee de
+  `staging/delta.parquet` en lotes de 500 filas desde disco.
 
 **Limitación conocida del emulador**
 

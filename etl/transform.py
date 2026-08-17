@@ -86,15 +86,18 @@ def write_delta_parquet(
     delta_df: pl.DataFrame,
     staging_dir: str = "staging",
     output: str | None = None,
+    row_group_size: int = 500,
 ) -> Path:
     """Persists the computed delta frame for inspection/debugging.
 
     The ``diff`` CLI subcommand only calls this when ``--write`` is passed,
-    so this helper is side-effect-free by default.
+    so this helper is side-effect-free by default. ``row_group_size`` keeps
+    row groups aligned with Firestore batch sizes so the loader can stream
+    the file back from disk without loading it into memory.
     """
     out_path = Path(output) if output else Path(staging_dir) / "delta.parquet"
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    delta_df.write_parquet(out_path)
+    delta_df.write_parquet(out_path, row_group_size=row_group_size)
     return out_path
 
 

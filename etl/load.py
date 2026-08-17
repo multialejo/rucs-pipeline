@@ -3,6 +3,7 @@ import asyncio
 import sqlite3
 from pathlib import Path
 import polars as pl
+import pyarrow.parquet as pq
 from google.cloud.firestore_v1.async_client import AsyncClient
 
 BATCH_SIZE = 500
@@ -71,16 +72,59 @@ async def _commit_batch(
 
 
 async def load_to_firestore(df_delta: pl.DataFrame, collection_name: str = "catastro_sri", reset_checkpoint: bool = False):
+    _print_mode()
+    await _run_streaming_load(
+        _in_memory_chunks(df_delta),
+        total_records=len(df_delta),
+        collection_name=collection_name,
+        reset_checkpoint=reset_checkpoint,
+    )
+
+
+async def load_to_firestore_from_parquet(delta_path: str, collection_name: str = "catastro_sri", reset_checkpoint: bool = False):
+    """Streams a persisted delta Parquet file into Firestore in chunks.
+
+    Keeps the full delta off RAM during the load: only one batch of
+    ``BATCH_SIZE`` records is materialized at a time from disk, so the
+    resident footprint of the load phase drops from the whole DataFrame
+    to a single chunk. Checkpoints and retry logic are shared with the
+    in-memory loader.
+    """
+    _print_mode()
+    total_records = pq.ParquetFile(delta_path).metadata.num_rows
+    await _run_streaming_load(
+        _parquet_chunks(delta_path),
+        total_records=total_records,
+        collection_name=collection_name,
+        reset_checkpoint=reset_checkpoint,
+    )
+
+
+def _print_mode():
     emulator_host = os.getenv("FIRESTORE_EMULATOR_HOST")
     if emulator_host:
         print(f"Emulator mode detected: connecting to {emulator_host}")
     else:
         print("Production mode detected: connecting to GCP Firestore")
 
-    # In production, GOOGLE_APPLICATION_CREDENTIALS must point to a service
-    # account JSON key with Firestore write access. AsyncClient() picks it
-    # up automatically; when FIRESTORE_EMULATOR_HOST is set, credentials
-    # are bypassed entirely.
+
+def _in_memory_chunks(df_delta: pl.DataFrame):
+    for chunk_id, chunk_df in enumerate(df_delta.iter_slices(n_rows=BATCH_SIZE)):
+        yield chunk_id, chunk_df.to_dicts()
+
+
+def _parquet_chunks(delta_path: str):
+    parquet_file = pq.ParquetFile(delta_path)
+    for chunk_id, batch in enumerate(parquet_file.iter_batches(batch_size=BATCH_SIZE)):
+        yield chunk_id, batch.to_pylist()
+
+
+async def _run_streaming_load(
+    chunk_iter,
+    total_records: int,
+    collection_name: str,
+    reset_checkpoint: bool,
+):
     db = AsyncClient()
     semaphore = asyncio.Semaphore(MAX_CONCURRENCY)
     checkpoint_mgr = CheckpointManager()
@@ -88,18 +132,17 @@ async def load_to_firestore(df_delta: pl.DataFrame, collection_name: str = "cata
     if reset_checkpoint:
         checkpoint_mgr.clear()
 
-    total_chunks = (len(df_delta) // BATCH_SIZE) + (1 if len(df_delta) % BATCH_SIZE != 0 else 0)
-    print(f"Starting load of {len(df_delta):,} records in {total_chunks:,} batches...")
+    total_chunks = (total_records // BATCH_SIZE) + (1 if total_records % BATCH_SIZE != 0 else 0)
+    print(f"Starting load of {total_records:,} records in {total_chunks:,} batches...")
 
     tasks = []
     skipped_chunks = 0
 
-    for chunk_id, chunk_df in enumerate(df_delta.iter_slices(n_rows=BATCH_SIZE)):
+    for chunk_id, chunk_dicts in chunk_iter:
         if checkpoint_mgr.is_chunk_completed(chunk_id):
             skipped_chunks += 1
             continue
 
-        chunk_dicts = chunk_df.to_dicts()
         task = asyncio.create_task(
             _commit_batch(db, collection_name, chunk_dicts, chunk_id, checkpoint_mgr, semaphore)
         )

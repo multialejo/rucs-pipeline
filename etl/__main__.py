@@ -13,7 +13,7 @@ from etl.transform import (
     write_current_parquet,
     write_delta_parquet,
 )
-from etl.load import load_to_firestore
+from etl.load import BATCH_SIZE, load_to_firestore_from_parquet
 
 app = typer.Typer(help="CLI for the SRI RUC Catastro ETL pipeline to Firestore")
 
@@ -50,8 +50,11 @@ def run(
 
     typer.echo(f"   Records to upsert: {len(delta_df):,}")
 
+    delta_path = write_delta_parquet(delta_df, staging_dir=staging_dir, row_group_size=BATCH_SIZE)
+    del delta_df
+
     typer.echo("2. Loading data to Firestore / Firebase Emulator...")
-    asyncio.run(load_to_firestore(delta_df, collection, reset_checkpoint=reset_checkpoint))
+    asyncio.run(load_to_firestore_from_parquet(delta_path, collection, reset_checkpoint=reset_checkpoint))
 
     # Update the staging Parquet for the next cycle
     cleaned_df.write_parquet(Path(staging_dir) / "previous_catastro.parquet")

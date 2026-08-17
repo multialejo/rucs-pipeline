@@ -38,9 +38,11 @@ Desarrollar un pipeline ETL en formato que tome archivos de catastros del SRI de
 
 ## Fase 3: Carga (Load)
 
-* Conversión del DataFrame de Polars filtrado a diccionarios de Python (df.to_dicts()).
+* Persistencia del delta: el DataFrame filtrado se escribe a `staging/delta.parquet` (row groups de 500 filas) y se libera de memoria antes de cargar.
+* Lectura en streaming: la carga lee el delta de disco en lotes de 500 filas (`pyarrow` `iter_batches`), materializando solo un lote a la vez en diccionarios de Python (`to_pylist()`). La RAM de la fase de carga es mínima (constante, ~1 lote), independiente del volumen total.
 * Batching en Firebase: Implementación de escrituras en lote utilizando db.batch().
 * Segmentación automática de los datos en bloques de 500 registros por lote (límite de Firestore) para enviarlos en paralelo, maximizando la velocidad de subida.
+* Checkpoints: cada lote confirmado se registra en `staging/checkpoints.db`; si el proceso se interrumpe, la reanudación salta los lotes ya enviados (upsert idempotente).
 
 ## 4. Diccionario de Datos:
 
