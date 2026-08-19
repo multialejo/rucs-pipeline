@@ -1,4 +1,6 @@
 import polars as pl
+import pytest
+
 from etl.transform import clean_transform, compute_delta
 
 
@@ -14,6 +16,16 @@ def test_clean_transform_pads_and_builds_doc_id():
     assert result["NUMERO_ESTABLECIMIENTO"][0] == "001"
     assert result["RAZON_SOCIAL"][0] == "ACME CORP"
     assert result["doc_id"][0] == result["NUMERO_RUC"][0] + "_" + result["NUMERO_ESTABLECIMIENTO"][0]
+
+
+def test_clean_transform_rejects_duplicated_doc_ids():
+    df = pl.DataFrame({
+        "NUMERO_RUC": ["123456789", "123456789"],
+        "NUMERO_ESTABLECIMIENTO": ["1", "1"],
+        "RAZON_SOCIAL": ["acme corp", "acme corp"],
+    })
+    with pytest.raises(ValueError, match="duplicated doc_id"):
+        clean_transform(df)
 
 
 def test_compute_delta_returns_full_dataset_when_no_previous_snapshot(tmp_path):

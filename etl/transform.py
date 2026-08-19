@@ -12,7 +12,7 @@ def clean_transform(df: pl.DataFrame) -> pl.DataFrame:
         pl.col("RAZON_SOCIAL").str.to_uppercase().str.strip_chars(),
     ])
 
-    return typed.with_columns([
+    result = typed.with_columns([
         (pl.col("NUMERO_RUC") + "_" + pl.col("NUMERO_ESTABLECIMIENTO")).alias("doc_id"),
 
         # Enriched schema for invoicing
@@ -24,6 +24,26 @@ def clean_transform(df: pl.DataFrame) -> pl.DataFrame:
         pl.lit(False).cast(pl.Boolean).alias("esencial_especial"),
         pl.lit(False).cast(pl.Boolean).alias("artesano_calificado"),
     ])
+
+    _validate_unique_doc_ids(result)
+    return result
+
+
+def _validate_unique_doc_ids(df: pl.DataFrame) -> None:
+    """Fails fast on duplicated doc_ids.
+
+    A doc_id collision means two rows map to the same Firestore document,
+    so the loader's ``merge=True`` upserts silently overwrite one of them.
+    """
+    dup_rows = df.filter(pl.col("doc_id").is_duplicated())
+    if dup_rows.height:
+        n_ids = dup_rows["doc_id"].n_unique()
+        raise ValueError(
+            f"Found {dup_rows.height:,} rows with duplicated doc_id "
+            f"({n_ids:,} unique doc_ids). Each doc_id must be unique or "
+            "Firestore silently overwrites rows; deduplicate the source data "
+            "before loading."
+        )
 
 
 def compute_delta(df_current: pl.DataFrame, staging_dir: str = "staging") -> pl.DataFrame:

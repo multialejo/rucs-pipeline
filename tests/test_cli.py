@@ -88,7 +88,7 @@ def test_estimate_reports_batch_count(tmp_path):
     staging_dir.mkdir()
 
     rows = "\n".join(
-        f"123456789;1;acme{i}" for i in range(1234)
+        f"123456789;{i:03d};acme{i}" for i in range(1234)
     )
     (csv_dir / "SRI_RUC_Test.csv").write_text(
         "NUMERO_RUC;NUMERO_ESTABLECIMIENTO;RAZON_SOCIAL\n" + rows + "\n",
