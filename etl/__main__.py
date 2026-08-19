@@ -33,6 +33,11 @@ def run(
     collection: str = typer.Option("catastro_sri", help="Destination Firestore collection"),
     reset_checkpoint: bool = typer.Option(False, "--reset-checkpoint", help="Clears previous SQLite checkpoints"),
     resume: bool = typer.Option(False, "--resume", help="Reanuda la carga desde staging/delta.parquet sin re-transformar (RAM moderada)"),
+    concurrency: int = typer.Option(
+        2,
+        "--concurrency",
+        help="Lotes de 500 escrituras en paralelo. Bajo si Firestore responde 429 Quota exceeded (1-2 evita ráfagas que exceden la cuota; 20 es el máximo).",
+    ),
 ):
     """Runs the full Extract, Transform, Delta, and Checkpointed Load pipeline.
 
@@ -66,6 +71,7 @@ def run(
             reset_checkpoint=False,
             checkpoint_db=checkpoint_db,
             clear_checkpoints=False,
+            max_concurrency=concurrency,
         ))
 
         # Promote the snapshot persisted by the original run only after the
@@ -110,6 +116,7 @@ def run(
         reset_checkpoint=reset_checkpoint,
         checkpoint_db=checkpoint_db,
         clear_checkpoints=False,
+        max_concurrency=concurrency,
     ))
 
     # Update the staging Parquet for the next cycle, then clear checkpoints:
